@@ -3501,3 +3501,65 @@ test('示警併進各頁（v98）：站臺卡標地震（實測／縣市最大�
   await expect(page.locator('#hzSeg button[data-hz="tsu"]')).toHaveAttribute('aria-pressed', 'true');
   expect(errors).toEqual([]);
 });
+
+/* ── v99：氣象署資料集裡留著早就消散的颱風（2026-12-07 實測：查帕卡最後一報 11/11 14:00 還在） ── */
+function staleTc(tc, days = 25) {
+  const t = Date.now() - days * 86400e3;
+  tc.TyphoonName = 'CEMPAKA'; tc.CwaTyphoonName = '查帕卡'; tc.CwaTyNo = '31';
+  tc.AnalysisData.Fix.forEach(f => { f.DateTime = iso(t); });
+  tc.ForecastData.InitialTime = iso(t);
+  return tc;
+}
+
+test('過期的颱風不算活動中（v99）：最後一報 25 天前 → 總覽寫查無、講清楚是哪一顆多久沒更新，不畫名牌和路徑、不退去 GDACS', async ({ page }) => {
+  const f = typhoonFile();
+  staleTc(f.raw['W-C0034-005'].tropicalCyclones.TropicalCyclone);
+  let gdacs = 0;
+  const errors = await bootWith(page, [NEAR], { ty: f, routes: p => p.route(u => /gdacs\.org/.test(u.hostname), r => { gdacs++; r.abort(); }) });
+  await openTyphoon(page);
+  await expect(page.locator('#tyMsg')).toContainText('目前查無活動中的熱帶氣旋');
+  await expect(page.locator('#tyMsg')).toContainText('還留著查帕卡，但最後一報是');
+  await expect(page.locator('#tyMsg')).toContainText('已 25 天沒有更新');
+  await expect(page.locator('#tyMsg')).not.toContainText('解析不出來');           // 解析得出來，只是過期：不是程式壞掉
+  await expect(page.locator('#tyBody')).toBeEmpty();
+  expect(await page.evaluate(() => [DB.ty.data, DB.ty.list.length])).toEqual([null, 0]);
+  await page.locator('#tySeg button[data-ty="map"]').click();
+  await expect(page.locator('#mapWrap')).toBeHidden();                           // 不畫舊路徑
+  expect(gdacs).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test('過期的颱風不算活動中（v99）：一顆過期、一顆正在發報 → 只剩正在發報的那顆，沒有雙颱選擇列', async ({ page }) => {
+  const f = typhoonFile(), fresh = f.raw['W-C0034-005'].tropicalCyclones.TropicalCyclone;
+  const old = staleTc(JSON.parse(JSON.stringify(fresh)), 3);
+  f.raw['W-C0034-005'].tropicalCyclones.TropicalCyclone = [old, fresh];
+  const errors = await bootWith(page, [NEAR], { ty: f });
+  await openTyphoon(page);
+  await expect(page.locator('#tyBody')).toContainText('測試颱風');
+  await expect(page.locator('#tyBody')).not.toContainText('查帕卡');
+  await expect(page.locator('#tyPick')).toBeEmpty();
+  expect(await page.evaluate(() => DB.ty.list.map(t => t.name))).toEqual(['測試颱風']);
+  expect(errors).toEqual([]);
+});
+
+test('過期的颱風不算活動中（v99）：自己的授權碼直連氣象署也一樣，只回過期的那顆就寫查無、不退去 GDACS', async ({ page }) => {
+  const tc = staleTc(typhoonFile().raw['W-C0034-005'].tropicalCyclones.TropicalCyclone);
+  let gdacs = 0;
+  const errors = await bootWith(page, [NEAR], {
+    cfg: { cwaKey: 'CWA-TEST-KEY' },
+    ty: { v: 2, hasKey: false, updated: iso(Date.now()) },                         // 後端沒金鑰：走自己的授權碼
+    routes: async p => {
+      await p.route(u => /gdacs\.org/.test(u.hostname), r => { gdacs++; r.abort(); });
+      await p.route('https://opendata.cwa.gov.tw/**', r => {
+        const ds = new URL(r.request().url()).pathname.split('/').pop();
+        r.fulfill({ headers: { 'access-control-allow-origin': '*' },
+          json: ds === 'W-C0034-005' ? { records: { tropicalCyclones: { tropicalCyclone: [tc] } } } : { records: {} } });
+      });
+    },
+  });
+  await openTyphoon(page);
+  await expect(page.locator('#tyMsg')).toContainText('目前查無活動中的熱帶氣旋', { timeout: 15000 });
+  await expect(page.locator('#tyMsg')).toContainText('還留著查帕卡');
+  expect(gdacs).toBe(0);
+  expect(errors).toEqual([]);
+});

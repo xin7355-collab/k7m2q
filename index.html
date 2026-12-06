@@ -2122,7 +2122,7 @@ const CWA_BASE = 'https://opendata.cwa.gov.tw/api/v1/rest/datastore';
 /* 版本字串,要跟 sw.js 的 CACHE 對得上。
    離線快取是「快取優先」,裝過一次之後使用者可能整整幾天都在跑舊版,
    而畫面上完全看不出來 —— 設定頁把版本印出來,並給一顆手動更新的按鈕。 */
-const APP_VER = 'v98';
+const APP_VER = 'v99';
 const GDACS_URL = 'https://www.gdacs.org/gdacsapi/api/events/geteventlist/EVENTS4APP';
 const MIN_GAP = 60000;                       // 手動更新最短間隔，防止連點造成請求風暴
 let _last = 0, _busy = false, _autoT = null;
@@ -2167,15 +2167,28 @@ async function fetchCWAAll(key) {
 }
 /* 使用者自填授權碼與後端檔（data/typhoon.json 存的是原始 records）共用這一份解析,
    不在後端再寫一套 —— 兩套遲早漂移,同一顆颱風兩條路看到兩種結果。 */
+/* 氣象署「目前所有活動中熱帶氣旋」這個資料集，颱風減弱消散後有時不會拿掉（2026-12-07 實測：查帕卡最後一報是
+   11/11 14:00，25 天後還在清單裡），照單全收就會一直顯示一顆早就不在的颱風、畫它的路徑（使用者 12/7 回報）。
+   氣象署對活動中的颱風每 3～6 小時發一報，最後一報超過 24 小時沒更新就不算活動中；
+   不默默丟掉：總覽寫出是哪一顆、最後一報幾點、多久沒更新（tyStaleNote）。 */
+const TY_STALE_MS = 24 * 3600e3;
+let _tyStale = [];
 function parseCyclones(records) {
   const wrap = pick(records, 'tropicalCyclones', 'TropicalCyclones') || {};
   const list = toArr(pick(wrap, 'TropicalCyclone', 'tropicalCyclone'));
-  const out = list
-    .map(parseCyclone)
-    .filter(Boolean)
+  const parsed = list.map(parseCyclone).filter(Boolean), now = Date.now();
+  _tyStale = parsed.filter(t => now - t.t0 > TY_STALE_MS);
+  const out = parsed.filter(t => !(now - t.t0 > TY_STALE_MS))
     .sort((a, b) => distToTaiwan(a.pos) - distToTaiwan(b.pos));
-  _cwaSeen = { raw: list.length, ok: out.length };
+  _cwaSeen = { raw: list.length, ok: parsed.length, stale: _tyStale.length };
   return out;
+}
+function tyStaleNote() {
+  return _tyStale.map(t => {
+    const h = (Date.now() - t.t0) / 3600e3;
+    return `中央氣象署的颱風資料裡還留著${t.name}，但最後一報是 ${fmtShort(t.t0)}（已 ${h >= 48 ? Math.floor(h / 24) + ' 天' : Math.floor(h) + ' 小時'}沒有更新），`
+      + '應已減弱或消散，不再當成活動中的颱風顯示。';
+  }).join('');
 }
 async function fetchCWA(key) {                 // 舊呼叫點沿用：只要最該看的那一顆
   const all = await fetchCWAAll(key);
@@ -3685,7 +3698,7 @@ async function fetchStatic() {
     return { fail: `後端颱風資料已 ${Number.isFinite(age) ? Math.round(age / 3600000) + ' 小時' : '不知多久'}沒有更新（後端排程或網站部署可能停了，可到 GitHub 的 Actions 頁看「Fetch CWA data」與「Deploy to GitHub Pages」有沒有紅燈）` };
   }
   const typhoons = parseCyclones(j.raw['W-C0034-005']);
-  if (_cwaSeen.raw > 0 && !typhoons.length) {
+  if (_cwaSeen.raw > 0 && !_cwaSeen.ok) {
     return { fail: `後端檔裡有 ${_cwaSeen.raw} 筆熱帶氣旋，但風哨一筆都解析不出來（程式的問題，不是氣象署沒發布）` };
   }
   return {
@@ -4215,7 +4228,7 @@ async function loadTyphoon(manual) {
         // 不該再退到 GDACS 去撈出一個地球另一端的熱帶氣旋。
         // 查成功了也要記時間：不然「更新」旁邊永遠是上一顆颱風的時間,看起來像按了沒反應
         DB.ty.at = Date.now();
-        clearTyphoon(); renderTyphoon({ none: true, note }); renderStations();
+        clearTyphoon(); renderTyphoon({ none: true, note: tyStaleNote() }); renderStations();
         if (manual) toast('已更新：目前沒有颱風');
         return;
       }
@@ -4233,6 +4246,13 @@ async function loadTyphoon(manual) {
       }
       if (pathRes.status === 'fulfilled') {
         all = pathRes.value || [];
+        if (!all.length && _cwaSeen.stale) {
+          // 只剩過期沒更新的：氣象署答了「沒有活動中的」，不再退到 GDACS 撈地球另一端的熱帶氣旋
+          DB.ty.at = Date.now();
+          clearTyphoon(); renderTyphoon({ none: true, note: why + tyStaleNote() }); renderStations();
+          if (manual) toast('已更新：目前沒有颱風');
+          return;
+        }
         if (!all.length) {
           // 氣象署給了資料但一顆都解析不出來,跟氣象署沒發布是兩回事。
           // 講成一樣的話,等於把自己的 bug 說成別人沒資料。

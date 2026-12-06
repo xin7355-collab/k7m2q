@@ -155,8 +155,30 @@ def fetch_records(dataset):
     raise KeyRejected(scrub(f"{dataset}: 授權碼被拒（{rejected}）"))
 
 
-def count_cyclones(rec):
-    """跟前端 fetchCWAAll 同一套找法：大小寫都認、單筆物件也算一顆。"""
+STALE_SEC = 24 * 3600
+
+
+def _now():
+    return datetime.now(TW)
+
+
+def _last_fix(c, pick):
+    """這顆最後一報的分析時間（解析不了回 None）。"""
+    best = None
+    for f in _as_list(pick(pick(c, "AnalysisData", "analysisData") or {}, "Fix", "fix")):
+        try:
+            t = datetime.fromisoformat(str(pick(f, "DateTime", "dateTime", "FixTime", "fixTime")))
+        except (TypeError, ValueError):
+            continue
+        t = t if t.tzinfo else t.replace(tzinfo=TW)
+        best = t if best is None or t > best else best
+    return best
+
+
+def count_cyclones(rec, now=None):
+    """活動中的颱風有幾顆（fetch_gate 拿來決定「有颱風、每輪都抓」）。跟前端同一套找法：大小寫都認、單筆物件也算一顆。
+    氣象署這個資料集，颱風消散後有時不會拿掉（2026-12-07：查帕卡最後一報 11/11 14:00 還在），
+    最後一報超過 24 小時的不算；看不出時間的照算（寧可多抓）。原始 records 照樣原封寫進檔案，前端用同一條規則。"""
     def pick(o, *ks):
         for k in ks:
             if isinstance(o, dict) and o.get(k) is not None:
@@ -166,7 +188,13 @@ def count_cyclones(rec):
     lst = pick(wrap, "TropicalCyclone", "tropicalCyclone")
     if lst is None:
         return 0
-    return len(lst) if isinstance(lst, list) else 1
+    now = now or _now()
+    n = 0
+    for c in _as_list(lst):
+        t = _last_fix(c, pick)
+        if t is None or (now - t).total_seconds() <= STALE_SEC:
+            n += 1
+    return n
 
 
 def _as_list(x):
@@ -444,7 +472,7 @@ def main():
         print(prob_err, file=sys.stderr)
 
     doc = {"v": 2, "hasKey": True, "updated": now, "source": "datastore",
-           "count": count_cyclones(path),
+           "count": count_cyclones(path, _now()),
            "raw": {PATH_SET: path, WARN_SET: warn, PROB_SET: prob},
            "warnLog": merge_log(old_log, bulletins(warn) if warn else [], now)}
     if warn_err:
@@ -502,7 +530,8 @@ def _kmz(text):
 
 def selftest():
     """離線自我測試：計數、空殼不重寫、失敗時保留舊資料、金鑰被拒紅燈、標頭優先、金鑰遮蔽、侵襲機率。"""
-    global OUT, KEY
+    global OUT, KEY, _now
+    _now = lambda: datetime(2026, 10, 19, 11, 0, tzinfo=TW)      # noqa: E731 — 樣本是 10/19 的報，時鐘撥到那時
     ok = True
 
     def check(cond, msg):
@@ -510,7 +539,15 @@ def selftest():
         print(("  ✓ " if cond else "  ✗ ") + msg)
         ok = ok and bool(cond)
 
-    check(count_cyclones(SAMPLE_PATH) == 1, "單筆物件（沒包陣列）也算一顆")
+    at = datetime(2026, 10, 19, 11, 0, tzinfo=TW)
+    check(count_cyclones(SAMPLE_PATH, at) == 1, "單筆物件（沒包陣列）也算一顆")
+    check(count_cyclones(SAMPLE_PATH, at + timedelta(hours=25)) == 0,
+          "最後一報超過 24 小時沒更新（消散後還留在資料集裡）：不算活動中")
+    check(count_cyclones(SAMPLE_PATH, at + timedelta(hours=20)) == 1, "20 小時內有報：照算（排程慢、報與報之間都在這範圍內）")
+    stale_and_new = {"TropicalCyclones": {"TropicalCyclone": [
+        SAMPLE_PATH["tropicalCyclones"]["TropicalCyclone"],
+        {"TyphoonName": "NEW", "AnalysisData": {"Fix": [{"DateTime": "2026-11-20T08:00:00+08:00"}]}}]}}
+    check(count_cyclones(stale_and_new, datetime(2026, 11, 20, 12, 0, tzinfo=TW)) == 1, "舊的過期、新的照算：雙颱只剩一顆")
 
     b = bulletins(SAMPLE_WARN)
     check(b == [{"ty": "29", "name": "薔琵", "no": 4, "sub": 0, "kind": "SEA", "headline": "海上颱風警報",
@@ -525,7 +562,7 @@ def selftest():
     check(len(lg) == 1 and lg[0]["seen"] == "S1", "同一報只記一次，保留第一次看到的時間")
     old = dict(b[0], effective="2020-01-01T00:00:00+08:00", no=1)
     check(len(merge_log([old], b, "S")) == 1, "超過 90 天的舊報數會被清掉")
-    check(count_cyclones({"tropicalCyclones": {"tropicalCyclone": [{}, {}]}}) == 2, "小寫欄位、雙颱")
+    check(count_cyclones({"tropicalCyclones": {"tropicalCyclone": [{}, {}]}}) == 2, "小寫欄位、雙颱；看不出時間的照算（寧可多抓）")
     check(count_cyclones({}) == 0 and count_cyclones({"tropicalCyclones": {}}) == 0, "沒有颱風是 0，不會壞")
 
     pr = parse_prob(SAMPLE_PROB_KML)
