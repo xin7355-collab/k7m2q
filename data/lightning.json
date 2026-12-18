@@ -1,1 +1,1 @@
-{"hasKey":true,"updated":"2026-12-18T18:05:59+08:00","window":"2026-12-18 17:05 ~ 2026-12-18 18:05","source":"fileapi KMZ","n":0,"cg":0,"ic":0,"strikes":[]}
+{"hasKey":true,"updated":"2026-12-19T00:11:49+08:00","strikes":[],"n":0,"cg":0,"ic":0,"error":"fileapi KMZ: <urlopen error timed out>；fileapi KML: <urlopen error timed out>；datastore JSON: 超過本輪時間預算"}
